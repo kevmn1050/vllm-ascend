@@ -7,14 +7,11 @@ import hashlib
 import threading
 
 import torch
-from vllm.logger import init_logger
+from vllm.logger import logger
 
 from ..buffer import MemoryLocation
 from .base import Backend
-from .layerwise_keys import LayerwiseKeyBuilder
 from .threefs_layerwise import LayerwiseState, ThreeFSSchedulerClient
-
-logger = init_logger(__name__)
 
 
 def _load(path):
@@ -41,6 +38,9 @@ class ThreeFSBackend(Backend):
 
     @classmethod
     def bind_layerwise_keys(cls, *, vllm_config, **kwargs):
+        # Whole-block users do not need the layerwise layout API.
+        from .layerwise_keys import LayerwiseKeyBuilder
+
         config = vllm_config.kv_transfer_config.kv_connector_extra_config
         namespace = config["threefs_namespace"]
         return LayerwiseKeyBuilder(lambda g, h, r, s: f"{namespace}/{g}/{h}/{r}/{s}", pp_size=1)
@@ -56,8 +56,13 @@ class ThreeFSBackend(Backend):
         depth = extra_config.get("threefs_read_concurrency", 16)
         if use_layerwise and (type(depth) is not int or not 1 <= depth <= 16):
             raise ValueError("threefs_read_concurrency must be an integer from 1 to 16")
-        if parallel_config.tensor_parallel_size != 1 or parallel_config.pipeline_parallel_size != 1:
-            raise ValueError("The experimental 3FS backend requires TP1 and PP1")
+        if parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("The experimental 3FS backend requires PP1")
+        # Whole-block keys and write ownership are assigned by AscendStore.
+        # The layerwise index is process-local and cannot be shared across ranks.
+        tp = parallel_config.tensor_parallel_size
+        if tp != 1 and (use_layerwise or tp != 16):
+            raise ValueError("3FS supports TP1, or TP16 in whole-block mode only")
         self.device_id = torch.npu.current_device()
         self._lock = threading.RLock()
         self._config = extra_config["threefs_config"].encode()
