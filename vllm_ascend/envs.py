@@ -97,6 +97,28 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK": lambda: bool(
         int(os.getenv("VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK", "1"))
     ),
+    # Optional 3FS KVCache settings. The HF3FS_* aliases keep the original
+    # two-node test harness working. None of these options contains credentials.
+    # Local launcher TOML path. Required for I/O. Keep its contents private.
+    "VLLM_ASCEND_HF3FS_LAUNCHER": lambda: os.getenv("VLLM_ASCEND_HF3FS_LAUNCHER", os.getenv("HF3FS_LAUNCHER")),
+    # Local path to libhf3fs_bridge.so. Required for I/O.
+    "VLLM_ASCEND_HF3FS_BRIDGE_LIB": lambda: os.getenv("VLLM_ASCEND_HF3FS_BRIDGE_LIB", os.getenv("HF3FS_BRIDGE_LIB")),
+    # Required nonempty model/layout identifier, shared by all TP ranks.
+    "VLLM_ASCEND_HF3FS_NAMESPACE": lambda: os.getenv("VLLM_ASCEND_HF3FS_NAMESPACE", os.getenv("HF3FS_NAMESPACE")),
+    # Existing directory for per-process verification logs. Disabled when unset.
+    "VLLM_ASCEND_HF3FS_EVENTS": lambda: os.getenv("VLLM_ASCEND_HF3FS_EVENTS", os.getenv("HF3FS_EVENTS")),
+    # Table name, 1-16 UTF-8 bytes, default bench_demo.
+    "VLLM_ASCEND_HF3FS_TABLE": lambda: os.getenv("VLLM_ASCEND_HF3FS_TABLE", os.getenv("HF3FS_TABLE", "bench_demo")),
+    # Blob size in bytes, 4096 to min(8 MiB, SLOT_BYTES), default 2 MiB.
+    "VLLM_ASCEND_HF3FS_PART_BYTES": lambda: int(
+        os.getenv("VLLM_ASCEND_HF3FS_PART_BYTES", os.getenv("HF3FS_PART_BYTES", "2097152"))
+    ),
+    # Registered capacity per slot in bytes, at least PART_BYTES and at most 64 MiB, default 8 MiB.
+    "VLLM_ASCEND_HF3FS_SLOT_BYTES": lambda: int(
+        os.getenv("VLLM_ASCEND_HF3FS_SLOT_BYTES", os.getenv("HF3FS_SLOT_BYTES", "8388608"))
+    ),
+    # Registered slots per worker process, 1-256, default 2.
+    "VLLM_ASCEND_HF3FS_SLOTS": lambda: int(os.getenv("VLLM_ASCEND_HF3FS_SLOTS", os.getenv("HF3FS_SLOTS", "2"))),
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),

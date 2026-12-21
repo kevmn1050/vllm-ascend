@@ -438,11 +438,13 @@ sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend"] 
 # relies on ``mock.patch`` (which itself calls importlib.import_module) resolving
 # those real modules.
 _backend_module_paths = {
+    "hf3fs": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.hf3fs.backend",
     "mooncake": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend",
     "memcache": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend",
     "yuanrong": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend",
 }
 _backend_pkg.backend_map = {  # type: ignore[attr-defined]
+    "hf3fs": {"name": "HF3FSBackend", "path": _backend_module_paths["hf3fs"]},
     "mooncake": {"name": "MooncakeBackend", "path": _backend_module_paths["mooncake"]},
     "memcache": {"name": "MemcacheBackend", "path": _backend_module_paths["memcache"]},
     "yuanrong": {"name": "YuanrongBackend", "path": _backend_module_paths["yuanrong"]},

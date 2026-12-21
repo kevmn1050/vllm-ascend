@@ -15,6 +15,10 @@
 #
 
 backend_map = {
+    "hf3fs": {
+        "name": "HF3FSBackend",
+        "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.hf3fs.backend",
+    },
     "mooncake": {
         "name": "MooncakeBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend",
