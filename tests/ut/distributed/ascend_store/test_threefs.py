@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import ctypes as c
+import hashlib
+import json
+import os
 import sys
 from threading import Barrier
 from types import SimpleNamespace
@@ -61,8 +65,13 @@ def test_whole_block(sdk, options):
     assert store.exists([]) == []
     lib.three_check.return_value = -1
     assert store.exists(["x"]) == [0]
+    with pytest.raises(RuntimeError, match="before save"):
+        store.exists_for_save(["x"])
     assert store.put(["x"], [[128]], [[8]]) == [True]
     copy.assert_called_once_with(4096, 8, 128, 8, 2)
+    copy.reset_mock()
+    assert store.get(["x"], [[128]], [[8]]) == [0]
+    copy.assert_called_once_with(128, 8, 4096, 8, 1)
     lib.three_io.return_value = -1
     assert store.get(["x"], [[128]], [[8]]) == [-1]
     assert copy.call_count == 1
@@ -71,6 +80,71 @@ def test_whole_block(sdk, options):
     store.close()
     store.close()
     lib.three_close.assert_called_once()
+
+
+@pytest.mark.parametrize("tp,pp,layerwise", [(16, 1, True), (16, 2, False), (8, 1, False)])
+def test_unsupported_parallel_layout(tp, pp, layerwise):
+    parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=pp)
+    with pytest.raises(ValueError, match="TP16|PP1"):
+        get_backend_class("threefs")(parallel, extra_config=dict(CONFIG, use_layerwise=layerwise))
+
+
+def test_tp16_whole_block_across_ranks(sdk, tmp_path):
+    lib, copy = sdk
+    parallel = SimpleNamespace(tensor_parallel_size=16, pipeline_parallel_size=1)
+    config = dict(CONFIG, threefs_trace_dir=str(tmp_path))
+    host = c.create_string_buffer(5)
+    device = c.create_string_buffer(b"ab--cde", 7)
+    base = c.addressof(device)
+    args = (["shared"], [[base, base + 4]], [[2, 3]])
+    lib.three_buffer.side_effect = lambda session, size, out: setattr(out._obj, "value", c.addressof(host)) or 0
+    key = hashlib.sha256(b"unit\0shared").hexdigest()
+    drop_h2d = False
+
+    def memcpy(dst, capacity, src, size, kind):
+        if not (drop_h2d and kind == 1):
+            c.memmove(dst, src, size)
+        return 0
+
+    def check(session, names, count, hits):
+        for i in range(count):
+            hits[i] = int(names[i] == key.encode())
+        return 0
+
+    copy.side_effect = memcpy
+    lib.three_check.side_effect = check
+
+    def worker(rank):
+        with patch.object(threefs_backend, "get_tensor_model_parallel_rank", return_value=rank):
+            store = get_backend_class("threefs")(parallel, extra_config=config)
+        store.register_buffer([BufferDescriptor(address=base, size_bytes=7)])
+        return store
+
+    writer = worker(15)
+    assert writer.put(*args) == [True]
+    writer.close()
+    assert host.raw == b"abcde"
+    device.raw = b"..--..."
+    reader = worker(0)
+    assert reader.exists(["shared", "other"]) == [1, 0]
+    assert reader.get(*args) == [0]
+    assert device.raw == b"ab--cde"
+    assert [call.args[1:] for call in lib.three_io.call_args_list] == [(key.encode(), 5, 1), (key.encode(), 5, 0)]
+
+    # A successful H2D status alone must not certify stale device data.
+    device.raw = b"..--..."
+    drop_h2d = True
+    assert reader.get(*args) == [-1]
+    reader.close()
+    rows = [json.loads(line) for line in (tmp_path / f"events-{os.getpid()}.jsonl").read_text().splitlines()]
+    assert [row["op"] for row in rows] == ["register", "put", "register", "check", "get", "error"]
+    assert [rows[i]["rank"] for i in (1, 4)] == [15, 0]
+    assert rows[3]["hits"] == [key]
+    for row in (rows[1], rows[4]):
+        assert row["key"] == key and row["n"] == 5 and row["sizes"] == [2, 3]
+        assert row["sha256"] == hashlib.sha256(b"abcde").hexdigest()
+    assert rows[1]["npu_verified"] is False
+    assert rows[4]["npu_verified"] is True
 
 
 @pytest.mark.parametrize(
@@ -156,6 +230,8 @@ def test_shared_object_and_failure(reader, sdk):
         ({"use_layerwise": "false"}, "use_layerwise"),
         ({"use_layerwise": True, "use_scheduler_lookup": True}, "scheduler address"),
         ({"use_layerwise": True, "store_tp_size": 1}, "matching KV layouts"),
+        ({"threefs_trace_dir": "relative"}, "existing absolute directory"),
+        ({"use_layerwise": True, "threefs_trace_dir": "trace"}, "whole-block mode"),
     ],
 )
 def test_invalid_mode(options, reason):

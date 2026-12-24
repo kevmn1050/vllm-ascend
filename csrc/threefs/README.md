@@ -12,6 +12,14 @@ Set `threefs_library` in `kv_connector_extra_config` to the absolute path of
 build flag is required for the experimental Linux ELF extension proposed in
 [3FS RFC 498](https://github.com/deepseek-ai/3FS/issues/498).
 
+## Whole-block transfers
+
+Select `AscendStoreConnector` and `kv_role="kv_both"`. Set `backend="threefs"`, `use_layerwise=false`, `threefs_library`, `threefs_config` (the SDK launcher file), `threefs_table` and `threefs_namespace` in `kv_connector_extra_config`. Use a distinct namespace for each model revision and KV layout. Reuse that namespace when restarting with the same layout to read existing entries.
+
+Whole-block mode accepts TP1 or TP16 with PP1 and matching KV layouts. Omit `store_tp_size`. AscendStore assigns write ownership and constructs the keys. With replicated MLA KV, TP16 and no context parallelism, block number `i` is written by rank `i % 16`. Each rank can read the same object. Layerwise mode still requires TP1 because its index is local to a process.
+
+For optional diagnostics, set `threefs_trace_dir` to an existing absolute path in a private directory. Each worker appends JSON lines to `events-<pid>.jsonl`. Events identify the process, TP rank, namespace and operation. Checks list the hashed keys found. Successful transfers include the hashed object key, segment lengths, total byte count and SHA-256 of the host buffer. On GET the worker also copies the data back from the NPU and rejects the block if the digest differs. The trace contains no raw KV bytes. Leave this option unset for performance runs to avoid extra device transfers, hashing and file writes.
+
 ## Local SHM
 
 Only use this in an isolated single-host deployment with one trusted client,

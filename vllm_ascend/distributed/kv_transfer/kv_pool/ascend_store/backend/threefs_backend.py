@@ -4,9 +4,13 @@
 
 import ctypes as c
 import hashlib
+import json
+import os
 import threading
+from pathlib import Path
 
 import torch
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import logger
 
 from ..buffer import MemoryLocation
@@ -24,6 +28,44 @@ def _load(path):
     lib.three_io.argtypes = [ptr, c.c_char_p, c.c_size_t, c.c_int]
     lib.three_check.argtypes = [ptr, c.POINTER(c.c_char_p), c.c_size_t, c.POINTER(c.c_int)]
     return lib
+
+
+class _TransferTrace:
+    """Opt-in whole-block diagnostics. Only a traced GET reads back device memory."""
+
+    def __init__(self, directory: str, namespace: str):
+        if not isinstance(directory, str) or not Path(directory).is_absolute() or not Path(directory).is_dir():
+            raise ValueError("threefs_trace_dir must be an existing absolute directory")
+        self._path = Path(directory) / f"events-{os.getpid()}.jsonl"
+        self._worker = dict(pid=os.getpid(), rank=get_tensor_model_parallel_rank(), ns=namespace)
+
+    def record(self, op: str, **fields) -> None:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(self._path, flags, 0o600), "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(dict(self._worker, op=op, **fields)) + "\n")
+
+    def transfer(self, name: bytes, segments: list[tuple[int, int]], put: bool, digest: str) -> int:
+        sizes = [size for _, size in segments]
+        if not put and not self._verify_readback(segments, digest):
+            self.record("error", key=name.decode(), detail="3FS device readback failed")
+            logger.error("3FS device readback failed for key=%s", name[:12].decode())
+            return -1
+        self.record(
+            "put" if put else "get", key=name.decode(), n=sum(sizes), sizes=sizes, sha256=digest, npu_verified=not put
+        )
+        return 0
+
+    @staticmethod
+    def _verify_readback(segments: list[tuple[int, int]], expected: str) -> bool:
+        import acl
+
+        digest = hashlib.sha256()
+        scratch = c.create_string_buffer(max(size for _, size in segments))
+        for device, size in segments:
+            if acl.rt.memcpy(c.addressof(scratch), size, device, size, 2):
+                return False
+            digest.update(memoryview(scratch)[:size])
+        return digest.hexdigest() == expected
 
 
 class ThreeFSBackend(Backend):
@@ -63,7 +105,6 @@ class ThreeFSBackend(Backend):
         tp = parallel_config.tensor_parallel_size
         if tp != 1 and (use_layerwise or tp != 16):
             raise ValueError("3FS supports TP1, or TP16 in whole-block mode only")
-        self.device_id = torch.npu.current_device()
         self._lock = threading.RLock()
         self._config = extra_config["threefs_config"].encode()
         self._table = extra_config["threefs_table"].encode()
@@ -71,6 +112,11 @@ class ThreeFSBackend(Backend):
         if not self._namespace:
             raise ValueError("Use a nonempty namespace unique to the model revision and KV layout")
         self._trace = extra_config.get("threefs_trace", False)
+        directory = extra_config.get("threefs_trace_dir")
+        if directory is not None and use_layerwise:
+            raise ValueError("threefs_trace_dir requires whole-block mode")
+        self._events = _TransferTrace(directory, extra_config["threefs_namespace"]) if directory is not None else None
+        self.device_id = torch.npu.current_device()
         self._lib = _load(extra_config["threefs_library"])
         self._session = c.c_void_p()
         self._ranges = []
@@ -94,6 +140,8 @@ class ThreeFSBackend(Backend):
             raise ValueError("Only NPU buffers are supported")
         with self._lock:
             self._ranges = [(b.address, b.address + b.size_bytes) for b in buffers]
+            if self._events:
+                self._events.record("register")
 
     def unregister_kv_caches(self):
         with self._lock:
@@ -106,6 +154,13 @@ class ThreeFSBackend(Backend):
         return hashlib.sha256(self._namespace + b"\0" + key.encode()).hexdigest().encode()
 
     def exists(self, keys):
+        return self._exists(keys, for_save=False)
+
+    def exists_for_save(self, keys):
+        # A failed check cannot tell the writer which objects are safe to publish.
+        return self._exists(keys, for_save=True)
+
+    def _exists(self, keys, *, for_save):
         if self._layerwise is not None:
             return list(map(int, self.batch_is_readable(keys)))
         n = len(keys)
@@ -116,8 +171,14 @@ class ThreeFSBackend(Backend):
         with self._lock:
             self.ensure_initialized()
             if self._lib.three_check(self._session, names, n, hits):
+                if self._events:
+                    self._events.record("error", detail="3FS check failed")
+                if for_save:
+                    raise RuntimeError("3FS check failed before save")
                 logger.warning("3FS check failed, treating batch as misses")
                 return [0] * n
+            if self._events:
+                self._events.record("check", hits=[name.decode() for name, hit in zip(names, hits) if hit])
         if self._trace:
             logger.info("THREEFS_CHECK %d/%d", sum(hits), n)
         return list(hits)
@@ -154,19 +215,24 @@ class ThreeFSBackend(Backend):
                         offset += n
                 if not rc and put:
                     rc = self._lib.three_io(self._session, name, size, 1)
-                results.append(rc)
                 if rc:
                     logger.error("3FS transfer failed, rc=%d", rc)
-                elif self._trace:
+                    if self._events:
+                        self._events.record("error", key=name.decode(), detail=f"3FS transfer failed, rc={rc}")
+                elif self._trace or self._events:
                     digest = hashlib.sha256((c.c_ubyte * size).from_address(host.value)).hexdigest()
-                    logger.info(
-                        "THREEFS_%s key=%s bytes=%d rc=%d digest=%s",
-                        "PUT" if put else "GET",
-                        name[:12].decode(),
-                        size,
-                        rc,
-                        digest,
-                    )
+                    if self._events:
+                        rc = self._events.transfer(name, segments, put, digest)
+                    if self._trace:
+                        logger.info(
+                            "THREEFS_%s key=%s bytes=%d rc=%d digest=%s",
+                            "PUT" if put else "GET",
+                            name[:12].decode(),
+                            size,
+                            rc,
+                            digest,
+                        )
+                results.append(rc)
         return results
 
     def put(self, keys, addrs, sizes, session_ids=None, *, memory_location=None):
