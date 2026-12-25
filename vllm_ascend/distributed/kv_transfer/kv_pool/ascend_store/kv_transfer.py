@@ -813,6 +813,11 @@ class KVTransferThread(threading.Thread):
         """
         if not require_exists_check and not self.m_store.requires_exists_before_put:
             return list(range(len(keys)))
+        # A failed 3FS check must abort this save. lookup() treats errors as cache misses.
+        exists_for_save = getattr(type(self.m_store), "exists_for_save", None)
+        if exists_for_save is not None:
+            states = require_aligned_batch_results("exists_for_save", keys, exists_for_save(self.m_store, keys))
+            return [index for index, state in enumerate(states) if state == 0]
         exists_states = self.lookup(keys)
         return [index for index, exists in enumerate(exists_states) if not exists]
 

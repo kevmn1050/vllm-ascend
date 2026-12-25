@@ -20,6 +20,10 @@ from typing import Any
 # the registry is annotated explicitly: without it mypy joins the per-backend
 # dicts to object and every .get()/[] on an entry fails to type-check.
 backend_map: dict[str, dict[str, Any]] = {
+    "threefs": {
+        "name": "ThreeFSBackend",
+        "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.threefs_backend",
+    },
     "mooncake": {
         "name": "MooncakeBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend",
