@@ -15,6 +15,7 @@
 #
 
 backend_map = {
+    "threefs": {"name": "ThreeFSBackend", "path": __name__ + ".threefs_backend"},
     "mooncake": {
         "name": "MooncakeBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend",

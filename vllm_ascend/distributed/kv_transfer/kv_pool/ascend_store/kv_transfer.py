@@ -792,7 +792,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             if not keys:
                 continue
-            exists_states = self.lookup(keys)
+            # Some backends require a definitive miss before publishing a block.
+            # Propagate failed checks to _handle_request so this save is skipped.
+            if callable(getattr(type(self.m_store), "exists_for_save", None)):
+                exists_states = self.m_store.exists_for_save(keys)
+            else:
+                exists_states = self.lookup(keys)
             missing_indices = [index for index, exists in enumerate(exists_states) if not exists]
             if not missing_indices:
                 continue
