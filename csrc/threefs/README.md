@@ -3,7 +3,7 @@
 This port of [PR #27210](https://github.com/vllm-project/vllm-ascend/pull/27210) uses the vLLM-Ascend v0.30.0rc1 worker API and an unmodified [3FS vnext SDK](https://github.com/deepseek-ai/3FS/tree/1ef19c8e60e3f6f5efdaa95c640c5ca7969bfc03).
 The scheduler queries a worker over the existing lookup socket. Workers copy whole blocks between NPU memory and a registered host buffer for 3FS RDMA transfers.
 
-Use **TP1 or TP16, PP1**, matching KV layouts, no context parallelism, and uncompressed KV. Omit `store_tp_size` and disable layerwise mode. Start with a single KV cache group. AscendStore assigns the writer of each block. For replicated MLA with TP16, writers rotate across ranks and all ranks can load the same object. Sharded KV uses separate keys per shard.
+Use **TP1, TP8 or TP16 with PP1**. Keep the same KV layout on both launches and leave prefill and decode context parallel sizes at 1. Models that set `compress_ratios` require a lazy initialization path that this backend does not support. Omit `store_tp_size` and disable layerwise mode. Start with a single KV cache group. For replicated MLA, AscendStore rotates writes across TP ranks and all ranks can load the same object. Sharded KV uses separate keys per shard.
 
 ## Build and install in the inference container
 
@@ -37,7 +37,7 @@ SDK=/absolute/path/to/3fs-sdk
 LAUNCHER=/absolute/path/to/kvcache_launcher.toml
 TABLE=bench_demo
 MODEL=/absolute/path/to/model
-TP=16
+TP=8
 ```
 
 If you already have the SDK, skip the next block. Otherwise build the SDK from stock sources on a compatible build machine with the [3FS prerequisites](https://github.com/deepseek-ai/3FS/tree/1ef19c8e60e3f6f5efdaa95c640c5ca7969bfc03). These commands assume the same container.
@@ -71,6 +71,8 @@ test -r "$SDK/lib/libjemalloc.so.2" && test -r "$LAUNCHER"
 LD_PRELOAD="$SDK/lib/libjemalloc.so.2" python3 -c 'import ctypes,sys,vllm_ascend; print(vllm_ascend.__file__); print(ctypes.CDLL(sys.argv[1]).three_open)' "$D/bridge/libthreefs.so"
 ```
 
+For a table that can route writes to RS(4,2) erasure coding, pass `-DTHREEFS_EC_4_2=ON` on the bridge CMake configure line above and rebuild the bridge. This opts the serial whole-block API (`three_io`) into registering `6 * ceil(bytes / 4)` bytes for both reads and writes. For example a 256 KiB payload uses 384 KiB of host memory. Only the 256 KiB payload is counted, hashed and copied to or from the NPU. The stock SDK chooses the storage policy using the table configuration. The default build and the independent, packed `three_transfer` slices support CR only. Do not use this option for an arbitrary EC layout.
+
 Check that the printed package path is under `$D/site`. Keep the same namespace across the restart. Use a fresh namespace for every different model revision, KV layout or independent run.
 
 ```bash
@@ -81,7 +83,7 @@ PHASE=write
 
 ## Start vLLM in the foreground
 
-Use your model's normal quantization and parallelism options. Set `TP=1` for a small single-device model. Use TP16 only with a compatible model and 16 available devices. The example uses a 128-token block size and the standard A5 CLI. Use paths without double quotes or backslashes.
+Use your model's normal quantization and parallelism options. The example uses eight A5 devices and 128-token blocks. Set `TP=1` for a small single-device model or `TP=16` for a compatible model on 16 devices. Use paths without double quotes or backslashes.
 
 ```bash
 KV=$(cat <<EOF
@@ -146,4 +148,4 @@ print("PASS", len(puts), "distinct writes,", len(gets), "verified reads")
 PY
 ```
 
-This check targets the example request with a single full-attention group, 128-token blocks and a cold local cache. It requires all 2,176 cacheable tokens and compares each GET with the corresponding PUT and an additional NPU readback. For replicated MLA on TP16, 17 reused blocks give 272 verified reads. Adjust the expected hit count for a different prompt or block size. Omit `threefs_trace_dir` for performance measurements to avoid hashing, device readback and trace file writes. Test entries remain in the table. Follow the cluster's test data retention policy.
+This check targets the example request with a single full-attention group, 128-token blocks and a cold local cache. It requires all 2,176 cacheable tokens and compares each GET with the corresponding PUT and an additional NPU readback. For replicated MLA, reading all 17 blocks on every rank gives 136 verified reads on TP8 or 272 on TP16. Adjust the expected hit count for a different prompt or block size. Omit `threefs_trace_dir` for performance measurements to avoid hashing, device readback and trace file writes. Test entries remain in the table. Follow the cluster's test data retention policy.

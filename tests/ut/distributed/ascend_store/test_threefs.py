@@ -136,7 +136,7 @@ def test_whole_block(sdk, options):
         (16, 1, {"use_layerwise": True}, "use_layerwise"),
         (1, 1, {"use_layerwise": True}, "use_layerwise"),
         (16, 2, {}, "PP1"),
-        (8, 1, {}, "TP16"),
+        (4, 1, {}, "TP8"),
         (16, 1, {"store_tp_size": 16}, "matching"),
         (16, 1, {"prefill_tp_size": 8}, "matching"),
         (16, 1, {"decode_tp_size": 8}, "matching"),
@@ -148,26 +148,31 @@ def test_unsupported_parallel_layout(tp, pp, options, reason):
         ThreeFSBackend(parallel, extra_config=dict(CONFIG, **options))
 
 
-def test_tp16_sender_shards_replicated_mla_blocks(sdk):
+@pytest.mark.parametrize("tp", [8, 16])
+def test_sender_shards_replicated_mla_blocks(sdk, tp):
     lib, _ = sdk
-    parallel = SimpleNamespace(tensor_parallel_size=16, pipeline_parallel_size=1)
-    db = ChunkedTokenDatabase([KeyMetadata("test", 0, 0, 0, 0)], [16], None)
+    parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)
+    block_size = 16
+    db = ChunkedTokenDatabase([KeyMetadata("test", 0, 0, 0, 0)], [block_size], None)
     db.set_group_buffers({0: [128]}, {0: [8]})
-    blocks = list(range(32))
+    # One extra block after the last full round belongs to rank zero.
+    blocks = list(range(17))
+    num_tokens = len(blocks) * block_size
     hashes = [f"hash{i}".encode() for i in blocks]
-    req = ReqMeta(req_id="r1", save_end_token=512, block_ids_by_group=[blocks], block_hashes=hashes)
+    req = ReqMeta(req_id="r1", save_end_token=num_tokens, block_ids_by_group=[blocks], block_hashes=hashes)
     store = ThreeFSBackend(parallel, extra_config=CONFIG)
     store.register_buffer([128], [8 * len(blocks)])
-    keys = [store._key(key) for _, _, key, _, _ in db.process_token_key_strings_with_block_ids(512, hashes, blocks)]
-    assert len(set(keys)) == 32
-    for rank in range(16):
+    entries = db.process_token_key_strings_with_block_ids(num_tokens, hashes, blocks)
+    keys = [store._key(key) for _, _, key, _, _ in entries]
+    assert len(set(keys)) == len(blocks)
+    for rank in range(tp):
         sender = KVCacheStoreSendingThread(
             store,
             db,
-            block_size=16,
+            block_size=block_size,
             tp_rank=rank,
-            tp_size=16,
-            put_step=16,
+            tp_size=tp,
+            put_step=tp,
             kv_role="kv_both",
             group_uses_align_state=[False],
         )
@@ -177,7 +182,7 @@ def test_tp16_sender_shards_replicated_mla_blocks(sdk):
         lib.three_io.assert_not_called()
         lib.three_check.return_value = 0
         sender._handle_stored_request(req)
-        assert [call.args[1] for call in lib.three_io.call_args_list] == keys[rank::16]
+        assert [call.args[1] for call in lib.three_io.call_args_list] == keys[rank::tp]
         lib.three_io.reset_mock()
     store.close()
 
@@ -214,9 +219,10 @@ def test_sender_skips_existing_keys_and_never_publishes_failed_put(sdk):
     store.close()
 
 
-def test_tp16_whole_block_across_ranks(sdk, tmp_path):
+@pytest.mark.parametrize("tp", [8, 16])
+def test_whole_block_across_ranks(sdk, tmp_path, tp):
     lib, copy = sdk
-    parallel = SimpleNamespace(tensor_parallel_size=16, pipeline_parallel_size=1)
+    parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)
     config = dict(CONFIG, threefs_trace_dir=str(tmp_path))
     host = np.empty(5, dtype=np.uint8)
     device = c.create_string_buffer(b"ab--cde", 7)
@@ -245,7 +251,7 @@ def test_tp16_whole_block_across_ranks(sdk, tmp_path):
         store.register_buffer([base], [7])
         return store
 
-    writer = worker(15)
+    writer = worker(tp - 1)
     assert writer.put(*args) == [True]
     writer.close()
     assert host.tobytes() == b"abcde"
@@ -263,7 +269,7 @@ def test_tp16_whole_block_across_ranks(sdk, tmp_path):
     reader.close()
     rows = [json.loads(line) for line in (tmp_path / f"events-{os.getpid()}.jsonl").read_text().splitlines()]
     assert [row["op"] for row in rows] == ["register", "put", "register", "check", "get", "error"]
-    assert [rows[i]["rank"] for i in (1, 4)] == [15, 0]
+    assert [rows[i]["rank"] for i in (1, 4)] == [tp - 1, 0]
     assert rows[3]["hits"] == [key]
     for row in (rows[1], rows[4]):
         assert row["key"] == key and row["n"] == 5 and row["sizes"] == [2, 3]

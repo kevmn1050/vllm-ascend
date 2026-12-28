@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -17,6 +18,20 @@ std::shared_ptr<IoBufHandle> allocateLocal(KvCacheLibClient&, size_t, uint8_t**)
 namespace {
 using namespace hf3fs::kvcache::lib;
 constexpr uint64_t timeoutUs = 15000000;
+// The SDK stores parity after the k padded data fragments, including on
+// recovery reads. The key, payload length and bytes copied to the NPU stay unchanged.
+constexpr size_t wholeBlockBytes(size_t bytes) {
+#ifdef THREEFS_EC_4_2
+    const size_t fragment = bytes / 4 + (bytes % 4 != 0);
+    if (fragment > std::numeric_limits<size_t>::max() / 6) throw std::overflow_error("3FS EC buffer overflow");
+    return fragment * 6;
+#else
+    return bytes;
+#endif
+}
+#ifdef THREEFS_EC_4_2
+static_assert(wholeBlockBytes(262144) == 393216 && wholeBlockBytes(262145) == 393222);
+#endif
 struct Session {
     std::shared_ptr<KvCacheLibClient> client;
     std::shared_ptr<KvCacheLibTable> table;
@@ -24,6 +39,7 @@ struct Session {
     std::shared_ptr<IoBufHandle> registration;
     uint8_t* shared = nullptr;
     size_t capacity = 0;
+    size_t payloadCapacity = 0;
 
     ~Session() {
         registration.reset();
@@ -106,14 +122,20 @@ int three_check(Session* s, const char** names, size_t n, int* hits) {
 }
 int three_buffer(Session* s, size_t bytes, void** ptr) {
     return checked([&] {
-        s->reserve(bytes);
+        if (!bytes) throw std::runtime_error("empty 3FS buffer");
+        s->reserve(wholeBlockBytes(bytes));
+        s->payloadCapacity = bytes;
         *ptr = s->shared ? s->shared : s->data.get();
     });
 }
-int three_transfer(Session* s, const char* name, size_t offset, size_t bytes, int put) {
+static int transfer(Session* s, const char* name, size_t offset, size_t bytes, int put, bool wholeBlock) {
     return checked([&] {
-        if (!bytes || offset >= s->capacity || bytes > s->capacity - offset) throw std::runtime_error("bad transfer size");
-        auto buf = bytes == s->capacity ? s->registration : s->client->sub_slice(*s->registration, offset, bytes);
+        if (!bytes || offset >= s->payloadCapacity || bytes > s->payloadCapacity - offset)
+            throw std::runtime_error("bad transfer size");
+        // Never let a sliced request use another request's data for parity.
+        const size_t extent = wholeBlock ? wholeBlockBytes(bytes) : bytes;
+        if (extent > s->capacity - offset) throw std::runtime_error("bad registered extent");
+        auto buf = extent == s->capacity ? s->registration : s->client->sub_slice(*s->registration, offset, extent);
         if (!buf) throw std::runtime_error("invalid host buffer slice");
         if (put) {
             WriteRequest op;
@@ -135,7 +157,10 @@ int three_transfer(Session* s, const char* name, size_t offset, size_t bytes, in
         }
     });
 }
+int three_transfer(Session* s, const char* name, size_t offset, size_t bytes, int put) {
+    return transfer(s, name, offset, bytes, put, false);
+}
 int three_io(Session* s, const char* name, size_t bytes, int put) {
-    return three_transfer(s, name, 0, bytes, put);
+    return transfer(s, name, 0, bytes, put, true);
 }
 }
