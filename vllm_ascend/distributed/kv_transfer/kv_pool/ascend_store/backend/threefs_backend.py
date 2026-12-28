@@ -84,8 +84,8 @@ class ThreeFSBackend(Backend):
             raise ValueError("The experimental 3FS backend requires PP1")
         # AscendStore assigns whole-block keys and write ownership.
         tp = parallel_config.tensor_parallel_size
-        if tp not in (1, 8, 16):
-            raise ValueError("3FS supports TP1, TP8 or TP16 in whole-block mode")
+        if tp not in (1, 4, 8, 16):
+            raise ValueError("3FS supports TP1, TP4, TP8 or TP16 in whole-block mode")
         if "store_tp_size" in extra_config or any(
             extra_config.get(field, tp) != tp for field in ("prefill_tp_size", "decode_tp_size")
         ):

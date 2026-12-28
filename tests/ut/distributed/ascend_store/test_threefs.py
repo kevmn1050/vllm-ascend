@@ -136,7 +136,8 @@ def test_whole_block(sdk, options):
         (16, 1, {"use_layerwise": True}, "use_layerwise"),
         (1, 1, {"use_layerwise": True}, "use_layerwise"),
         (16, 2, {}, "PP1"),
-        (4, 1, {}, "TP8"),
+        (2, 1, {}, "TP4"),
+        (4, 1, {"prefill_tp_size": 8}, "matching"),
         (16, 1, {"store_tp_size": 16}, "matching"),
         (16, 1, {"prefill_tp_size": 8}, "matching"),
         (16, 1, {"decode_tp_size": 8}, "matching"),
@@ -148,7 +149,7 @@ def test_unsupported_parallel_layout(tp, pp, options, reason):
         ThreeFSBackend(parallel, extra_config=dict(CONFIG, **options))
 
 
-@pytest.mark.parametrize("tp", [8, 16])
+@pytest.mark.parametrize("tp", [4, 8, 16])
 def test_sender_shards_replicated_mla_blocks(sdk, tp):
     lib, _ = sdk
     parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)
@@ -219,7 +220,7 @@ def test_sender_skips_existing_keys_and_never_publishes_failed_put(sdk):
     store.close()
 
 
-@pytest.mark.parametrize("tp", [8, 16])
+@pytest.mark.parametrize("tp", [4, 8, 16])
 def test_whole_block_across_ranks(sdk, tmp_path, tp):
     lib, copy = sdk
     parallel = SimpleNamespace(tensor_parallel_size=tp, pipeline_parallel_size=1)

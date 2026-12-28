@@ -3,7 +3,7 @@
 This port of [PR #27210](https://github.com/vllm-project/vllm-ascend/pull/27210) uses the vLLM-Ascend v0.30.0rc1 worker API and an unmodified [3FS vnext SDK](https://github.com/deepseek-ai/3FS/tree/1ef19c8e60e3f6f5efdaa95c640c5ca7969bfc03).
 The scheduler queries a worker over the existing lookup socket. Workers copy whole blocks between NPU memory and a registered host buffer for 3FS RDMA transfers.
 
-Use **TP1, TP8 or TP16 with PP1**. Keep the same KV layout on both launches and leave prefill and decode context parallel sizes at 1. Models that set `compress_ratios` require a lazy initialization path that this backend does not support. Omit `store_tp_size` and disable layerwise mode. Start with a single KV cache group. For replicated MLA, AscendStore rotates writes across TP ranks and all ranks can load the same object. Sharded KV uses separate keys per shard.
+Use **TP1, TP4, TP8 or TP16 with PP1**. Keep the same KV layout on both launches and leave prefill and decode context parallel sizes at 1. Models that set `compress_ratios` require a lazy initialization path that this backend does not support. Omit `store_tp_size` and disable layerwise mode. Start with a single KV cache group. For replicated MLA, AscendStore rotates writes across TP ranks and all ranks can load the same object. Sharded KV uses separate keys per shard.
 
 ## Build and install in the inference container
 
@@ -85,6 +85,15 @@ PHASE=write
 
 Use your model's normal quantization and parallelism options. The example uses eight A5 devices and 128-token blocks. Set `TP=1` for a small single-device model or `TP=16` for a compatible model on 16 devices. Use paths without double quotes or backslashes.
 
+For a model that fits on four A5 devices, run the following before the first launch to use NPUs 4–7. Keep both settings for the read phase. The trace records TP ranks 0–3. Use a fresh test directory and namespace when switching between TP4 and TP8.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+TP=4
+```
+
+Start the server with the selected TP size.
+
 ```bash
 KV=$(cat <<EOF
 {
@@ -148,4 +157,4 @@ print("PASS", len(puts), "distinct writes,", len(gets), "verified reads")
 PY
 ```
 
-This check targets the example request with a single full-attention group, 128-token blocks and a cold local cache. It requires all 2,176 cacheable tokens and compares each GET with the corresponding PUT and an additional NPU readback. For replicated MLA, reading all 17 blocks on every rank gives 136 verified reads on TP8 or 272 on TP16. Adjust the expected hit count for a different prompt or block size. Omit `threefs_trace_dir` for performance measurements to avoid hashing, device readback and trace file writes. Test entries remain in the table. Follow the cluster's test data retention policy.
+This check targets the example request with a single full-attention group, 128-token blocks and a cold local cache. It requires all 2,176 cacheable tokens and compares each GET with the corresponding PUT and an additional NPU readback. For replicated MLA, reading all 17 blocks on every rank gives 68 verified reads on TP4, 136 on TP8 or 272 on TP16. Adjust the expected hit count for a different prompt or block size. Omit `threefs_trace_dir` for performance measurements to avoid hashing, device readback and trace file writes. Test entries remain in the table. Follow the cluster's test data retention policy.
