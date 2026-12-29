@@ -71,7 +71,9 @@ test -r "$SDK/lib/libjemalloc.so.2" && test -r "$LAUNCHER"
 LD_PRELOAD="$SDK/lib/libjemalloc.so.2" python3 -c 'import ctypes,sys,vllm_ascend; print(vllm_ascend.__file__); print(ctypes.CDLL(sys.argv[1]).three_open)' "$D/bridge/libthreefs.so"
 ```
 
-For a table that can route writes to RS(4,2) erasure coding, pass `-DTHREEFS_EC_4_2=ON` on the bridge CMake configure line above and rebuild the bridge. This opts the serial whole-block API (`three_io`) into registering `6 * ceil(bytes / 4)` bytes for both reads and writes. For example a 256 KiB payload uses 384 KiB of host memory. Only the 256 KiB payload is counted, hashed and copied to or from the NPU. The stock SDK chooses the storage policy using the table configuration. The default build and the independent, packed `three_transfer` slices support CR only. Do not use this option for an arbitrary EC layout.
+For a table that can route writes to RS(4,2) erasure coding, pass `-DTHREEFS_EC_4_2=ON` on the bridge CMake configure line above and rebuild the bridge. This reserves `6 * ceil(bytes / 4)` bytes per whole block for both reads and writes, including batched IO. For example a 256 KiB payload uses 384 KiB of host memory. Only the 256 KiB payload is counted, hashed and copied to or from the NPU. The stock SDK chooses the storage policy using the table configuration. The default build and the independent, packed `three_transfer` slices support CR only. Do not use this option for an arbitrary EC layout.
+
+Set `threefs_batch_size` in `kv_connector_extra_config` to an integer from 2 to 16 to enable batched IO. Rebuild the bridge first. Omitting the option or setting it to 1 keeps the serial API. Each worker reserves two banks of registered host memory. With 8 objects per batch and 6,904,320 bytes per object, RS(4,2) needs about 158 MiB per worker. A PUT copies the next batch from the NPU while the SDK writes the current batch. A GET reads the next batch while copying the current batch to the NPU. Each call waits for all its batches even when `load_async` is false. Keys, payloads and result ordering stay unchanged.
 
 Check that the printed package path is under `$D/site`. Keep the same namespace across the restart. Use a fresh namespace for every different model revision, KV layout or independent run.
 
@@ -101,6 +103,7 @@ KV=$(cat <<EOF
   "kv_role": "kv_both",
   "kv_connector_extra_config": {
     "backend": "threefs", "use_layerwise": false, "load_async": false,
+    "threefs_batch_size": 8,
     "discard_partial_chunks": true, "lookup_rpc_port": "$NS-$PHASE",
     "threefs_library": "$D/bridge/libthreefs.so",
     "threefs_config": "$LAUNCHER", "threefs_table": "$TABLE",

@@ -8,7 +8,10 @@ import json
 import os
 import threading
 import weakref
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
@@ -27,6 +30,41 @@ def _load(path):
     lib.three_io.argtypes = [ptr, c.c_char_p, c.c_size_t, c.c_int]
     lib.three_check.argtypes = [ptr, c.POINTER(c.c_char_p), c.c_size_t, c.POINTER(c.c_int)]
     return lib
+
+
+def _bind_batch(lib):
+    ptr = c.c_void_p
+    size = c.c_size_t
+    try:
+        lib.three_batch_buffer.argtypes = [ptr, size, size, c.POINTER(ptr), c.POINTER(size)]
+        lib.three_batch_io.argtypes = [
+            ptr,
+            c.POINTER(c.c_char_p),
+            c.POINTER(size),
+            size,
+            size,
+            c.c_int,
+            c.POINTER(c.c_int),
+        ]
+    except AttributeError as exc:
+        raise RuntimeError("threefs_batch_size > 1 requires rebuilding the 3FS bridge with batch support") from exc
+
+
+class _Block(NamedTuple):
+    name: bytes
+    segments: list[tuple[int, int]]
+    size: int
+
+    def copy(self, host: int, put: bool) -> int:
+        import acl
+
+        # Keep ACL calls on the caller's device thread. Never copy EC padding.
+        for device, n in self.segments:
+            rc = acl.rt.memcpy(host, n, device, n, 2) if put else acl.rt.memcpy(device, n, host, n, 1)
+            if rc:
+                return rc
+            host += n
+        return 0
 
 
 class _TransferTrace:
@@ -90,6 +128,9 @@ class ThreeFSBackend(Backend):
             extra_config.get(field, tp) != tp for field in ("prefill_tp_size", "decode_tp_size")
         ):
             raise ValueError("ThreeFS requires matching KV layouts")
+        self._batch_size = extra_config.get("threefs_batch_size", 1)
+        if type(self._batch_size) is not int or not 1 <= self._batch_size <= 16:
+            raise ValueError("threefs_batch_size must be an integer from 1 to 16")
         self._lock = threading.RLock()
         self._config = extra_config["threefs_config"].encode()
         self._table = extra_config["threefs_table"].encode()
@@ -101,6 +142,9 @@ class ThreeFSBackend(Backend):
         self._events = _TransferTrace(directory, extra_config["threefs_namespace"]) if directory is not None else None
         self.device_id = torch.npu.current_device()
         self._lib = _load(extra_config["threefs_library"])
+        if self._batch_size > 1:
+            _bind_batch(self._lib)
+            logger.info("3FS batched IO enabled, threefs_batch_size=%d", self._batch_size)
         self._session = c.c_void_p()
         self._ranges = []
         self._closed = False
@@ -127,6 +171,13 @@ class ThreeFSBackend(Backend):
             if address <= 0 or length <= 0:
                 raise ValueError("Invalid NPU buffer address or length")
             ranges.append((address, address + length))
+        # Prefix maxima keep overlapping registrations searchable without
+        # implicitly joining adjacent regions into one larger allocation.
+        ranges.sort()
+        end = 0
+        for i, (start, stop) in enumerate(ranges):
+            end = max(end, stop)
+            ranges[i] = (start, end)
         with self._lock:
             self._ranges = ranges
             if self._events:
@@ -170,55 +221,116 @@ class ThreeFSBackend(Backend):
             logger.info("THREEFS_CHECK %d/%d", sum(hits), n)
         return list(hits)
 
-    def _transfer(self, keys, addrs, sizes, put):
-        import acl
+    def _block(self, key, addresses, lengths):
+        segments = list(zip(addresses, lengths, strict=True))
+        if not segments:
+            raise ValueError("KV segment outside registered NPU ranges")
+        size = 0
+        for address, n in segments:
+            i = bisect_right(self._ranges, (address, float("inf"))) - 1
+            if n <= 0 or i < 0 or address + n > self._ranges[i][1]:
+                raise ValueError("KV segment outside registered NPU ranges")
+            size += n
+        return _Block(self._key(key), segments, size)
+
+    def _finish(self, block, host, put, rc):
+        name, segments, size = block
+        if rc:
+            logger.error("3FS transfer failed, rc=%d", rc)
+            if self._events:
+                self._events.record("error", key=name.decode(), detail=f"3FS transfer failed, rc={rc}")
+        elif self._trace or self._events:
+            digest = hashlib.sha256((c.c_ubyte * size).from_address(host)).hexdigest()
+            if self._events:
+                rc = self._events.transfer(name, segments, put, digest)
+            if self._trace:
+                logger.info(
+                    "THREEFS_%s key=%s bytes=%d rc=%d digest=%s",
+                    "PUT" if put else "GET",
+                    name[:12].decode(),
+                    size,
+                    rc,
+                    digest,
+                )
+        return rc
+
+    def _single(self, block, put):
+        host = c.c_void_p()
+        rc = self._lib.three_buffer(self._session, block.size, c.byref(host))
+        if not rc and not put:
+            rc = self._lib.three_io(self._session, block.name, block.size, 0)
+        if not rc:
+            rc = block.copy(host.value, put)
+        if not rc and put:
+            rc = self._lib.three_io(self._session, block.name, block.size, 1)
+        return self._finish(block, host.value, put, rc)
+
+    def _batch_io(self, blocks, start, put):
+        count = len(blocks)
+        names = (c.c_char_p * count)(*(block.name for block in blocks))
+        sizes = (c.c_size_t * count)(*(block.size for block in blocks))
+        statuses = (c.c_int * count)()
+        if self._lib.three_batch_io(self._session, names, sizes, start, count, int(put), statuses):
+            return [-1] * count
+        return list(statuses)
+
+    def _pipeline(self, blocks, put):
+        width = self._batch_size
+        host, stride = c.c_void_p(), c.c_size_t()
+        size = max(block.size for block in blocks)
+        rc = self._lib.three_batch_buffer(self._session, size, 2 * width, c.byref(host), c.byref(stride))
+        if rc or not host.value or stride.value < size:
+            return [self._finish(block, None, put, -1) for block in blocks]
+
+        def slots(batch, start):
+            for i, block in enumerate(batch):
+                yield block, host.value + (start + i) * stride.value
 
         results = []
+
+        def finish(batch, start, statuses):
+            for (block, ptr), status in zip(slots(batch, start), statuses, strict=True):
+                if not put and not status:
+                    status = block.copy(ptr, False)
+                results.append(self._finish(block, ptr, put, status))
+
+        def prepare(batch, start):
+            if put and any(block.copy(ptr, True) for block, ptr in slots(batch, start)):
+                # Never submit stale data after an incomplete device copy.
+                finish(batch, start, [-1] * len(batch))
+                raise RuntimeError("3FS failed to store a batch after a device copy failure")
+
+        previous, previous_start = blocks[:width], 0
+        prepare(previous, previous_start)
+        if len(blocks) <= width:
+            finish(previous, previous_start, self._batch_io(previous, previous_start, put))
+            return results
+
+        # Only one SDK call owns the session at a time. The other bank can
+        # be copied concurrently. Join even on ACL/trace exceptions before
+        # releasing the session lock, so close/resize can never race the SDK.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="threefs-io") as io:
+            pending = io.submit(self._batch_io, previous, previous_start, put)
+            for offset in range(width, len(blocks), width):
+                batch = blocks[offset : offset + width]
+                start = offset % (2 * width)
+                prepare(batch, start)
+                statuses = pending.result()
+                pending = io.submit(self._batch_io, batch, start, put)
+                finish(previous, previous_start, statuses)
+                previous, previous_start = batch, start
+            finish(previous, previous_start, pending.result())
+        return results
+
+    def _transfer(self, keys, addrs, sizes, put):
         self.set_device()
         with self._lock:
             self.ensure_initialized()
-            for key, addresses, lengths in zip(keys, addrs, sizes, strict=True):
-                segments = list(zip(addresses, lengths, strict=True))
-                if not segments or any(
-                    n <= 0 or not any(lo <= a and a + n <= hi for lo, hi in self._ranges) for a, n in segments
-                ):
-                    raise ValueError("KV segment outside registered NPU ranges")
-                size = sum(n for _, n in segments)
-                host = c.c_void_p()
-                rc = self._lib.three_buffer(self._session, size, c.byref(host))
-                name = self._key(key)
-                if not rc and not put:
-                    rc = self._lib.three_io(self._session, name, size, 0)
-                if not rc:
-                    offset = 0
-                    for device, n in segments:
-                        p = host.value + offset
-                        # ACL_MEMCPY_DEVICE_TO_HOST = 2, ACL_MEMCPY_HOST_TO_DEVICE = 1.
-                        rc = acl.rt.memcpy(p, n, device, n, 2) if put else acl.rt.memcpy(device, n, p, n, 1)
-                        if rc:
-                            break
-                        offset += n
-                if not rc and put:
-                    rc = self._lib.three_io(self._session, name, size, 1)
-                if rc:
-                    logger.error("3FS transfer failed, rc=%d", rc)
-                    if self._events:
-                        self._events.record("error", key=name.decode(), detail=f"3FS transfer failed, rc={rc}")
-                elif self._trace or self._events:
-                    digest = hashlib.sha256((c.c_ubyte * size).from_address(host.value)).hexdigest()
-                    if self._events:
-                        rc = self._events.transfer(name, segments, put, digest)
-                    if self._trace:
-                        logger.info(
-                            "THREEFS_%s key=%s bytes=%d rc=%d digest=%s",
-                            "PUT" if put else "GET",
-                            name[:12].decode(),
-                            size,
-                            rc,
-                            digest,
-                        )
-                results.append(rc)
-        return results
+            blocks = [self._block(*args) for args in zip(keys, addrs, sizes, strict=True)]
+            # Submitting duplicate writes together risks an SDK write conflict.
+            if not blocks or self._batch_size == 1 or (put and len({b.name for b in blocks}) != len(blocks)):
+                return [self._single(block, put) for block in blocks]
+            return self._pipeline(blocks, put)
 
     def put(self, keys, addrs, sizes):
         results = self._transfer(keys, addrs, sizes, True)

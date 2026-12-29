@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// The Python owner serializes session changes and allows only disjoint reads in parallel.
+// The Python owner drains all outstanding transfers before resizing or closing a session.
 #include <KvCacheLib.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,8 @@ std::shared_ptr<IoBufHandle> allocateLocal(KvCacheLibClient&, size_t, uint8_t**)
 namespace {
 using namespace hf3fs::kvcache::lib;
 constexpr uint64_t timeoutUs = 15000000;
+constexpr size_t maxBatchObjects = 16;
+constexpr size_t maxBatchSlots = 2 * maxBatchObjects; // One bank for SDK IO and one for NPU copies.
 // The SDK stores parity after the k padded data fragments, including on
 // recovery reads. The key, payload length and bytes copied to the NPU stay unchanged.
 constexpr size_t wholeBlockBytes(size_t bytes) {
@@ -40,6 +43,8 @@ struct Session {
     uint8_t* shared = nullptr;
     size_t capacity = 0;
     size_t payloadCapacity = 0;
+    size_t batchSlots = 0;
+    size_t batchMaxBytes = 0;
 
     ~Session() {
         registration.reset();
@@ -76,6 +81,23 @@ struct Session {
 BlobKey blob(const char* name) {
     SmallBytesKey key(reinterpret_cast<const uint8_t*>(name), std::strlen(name));
     return {key, key, 0}; // Each whole-block object is an independent tree.
+}
+template<class Request>
+std::vector<Request> batchRequests(Session* s, const char** names, const size_t* sizes, size_t start, size_t count) {
+    const size_t stride = wholeBlockBytes(s->batchMaxBytes);
+    std::vector<Request> ops(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!names[i] || !*names[i] || !sizes[i] || sizes[i] > s->batchMaxBytes)
+            throw std::invalid_argument("invalid 3FS batch item");
+        auto& op = ops[i];
+        op.key = blob(names[i]);
+        op.dataLength = sizes[i];
+        // The SDK may write parity even during a recovery read. Give each key its own
+        // exact registered extent, never the trailing space in the bank or next slot.
+        op.buf = s->client->sub_slice(*s->registration, (start + i) * stride, wholeBlockBytes(sizes[i]));
+        if (!op.buf) throw std::runtime_error("invalid 3FS batch slice");
+    }
+    return ops;
 }
 template<class F>
 int checked(F fn) noexcept {
@@ -122,10 +144,61 @@ int three_check(Session* s, const char** names, size_t n, int* hits) {
 }
 int three_buffer(Session* s, size_t bytes, void** ptr) {
     return checked([&] {
+        s->batchSlots = 0;
         if (!bytes) throw std::runtime_error("empty 3FS buffer");
         s->reserve(wholeBlockBytes(bytes));
         s->payloadCapacity = bytes;
         *ptr = s->shared ? s->shared : s->data.get();
+    });
+}
+int three_batch_buffer(Session* s, size_t maxBytes, size_t slots, void** ptr, size_t* stride) {
+    return checked([&] {
+        if (!s) throw std::invalid_argument("missing 3FS session");
+        s->payloadCapacity = s->batchSlots = 0;
+        if (!ptr || !stride || !maxBytes || !slots || slots > maxBatchSlots)
+            throw std::invalid_argument("invalid 3FS batch dimensions");
+        const size_t extent = wholeBlockBytes(maxBytes);
+        if (extent > std::numeric_limits<size_t>::max() / slots)
+            throw std::overflow_error("3FS batch buffer overflow");
+        s->reserve(slots * extent);
+        s->batchSlots = slots;
+        s->batchMaxBytes = maxBytes;
+        *ptr = s->shared ? s->shared : s->data.get();
+        *stride = extent;
+    });
+}
+// Arrays are relative to this batch. Only the buffer offset uses the absolute slot index.
+// A nonzero return invalidates the whole batch, otherwise inspect each result in key order.
+int three_batch_io(Session* s, const char** names, const size_t* sizes, size_t start, size_t count,
+                   int put, int* results) {
+    return checked([&] {
+        if (!count || count > maxBatchObjects || !results) throw std::invalid_argument("invalid 3FS batch size");
+        std::fill_n(results, count, -1);
+        if (!s || !names || !sizes || start >= s->batchSlots || count > s->batchSlots - start ||
+            (put != 0 && put != 1))
+            throw std::invalid_argument("invalid 3FS batch transfer");
+        if (put) {
+            auto ops = batchRequests<WriteRequest>(s, names, sizes, start, count);
+            auto items = s->table->write(ops.data(), count, timeoutUs);
+            if (items.size() != count) throw std::runtime_error("wrong 3FS batch write response count");
+            for (size_t i = 0; i < count; ++i) {
+                if (items[i].isOK()) results[i] = 0;
+                else std::fprintf(stderr, "ThreeFS: write item %zu: %s\n", i, items[i].describe().c_str());
+            }
+        } else {
+            auto ops = batchRequests<ReadRequest>(s, names, sizes, start, count);
+            auto items = s->table->read(ops.data(), count, ReadOptions::withTimeout(timeoutUs));
+            if (items.size() != count) throw std::runtime_error("wrong 3FS batch read response count");
+            for (size_t i = 0; i < count; ++i) {
+                if (!items[i]) {
+                    std::fprintf(stderr, "ThreeFS: read item %zu: %s\n", i, items[i].error().describe().c_str());
+                } else if (items[i]->dataLength != sizes[i]) {
+                    std::fprintf(stderr, "ThreeFS: read item %zu: KV size mismatch\n", i);
+                } else {
+                    results[i] = 0;
+                }
+            }
+        }
     });
 }
 static int transfer(Session* s, const char* name, size_t offset, size_t bytes, int put, bool wholeBlock) {
